@@ -18,14 +18,14 @@ pub async fn download_video(url: String) -> Result<String, String> {
     let output_template = output_path.join("%(title)s.%(ext)s");
 
     let output = Command::new("yt-dlp")
+        .arg("--ffmpeg-location")
+        .arg("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg")
         .arg("-f")
-        .arg("bestvideo+bestaudio/best") // Download best quality
-        .arg("--write-auto-sub")         // Download auto-generated captions
-        .arg("--write-sub")              // Download manual captions
-        .arg("--sub-lang")
-        .arg("en")                       // Target specific English transcript
-        .arg("--convert-subs")
-        .arg("srt")                      // Convert to SRT
+        .arg("bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best") // Prefer mp4
+        .arg("--merge-output-format")
+        .arg("mp4") // Force merge to mp4
+        .arg("--print")
+        .arg("after_move:filepath")     // Print the final filepath
         .arg("-o")
         .arg(output_template.to_str().unwrap())
         .arg(&url)
@@ -33,10 +33,9 @@ pub async fn download_video(url: String) -> Result<String, String> {
         .map_err(|e| format!("Failed to execute yt-dlp: {}", e))?;
 
     if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        println!("Download successful: {}", stdout);
-        // We could return the specific filename parsed from stdout, but for now just success.
-        Ok("Download completed successfully".to_string())
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        println!("Download successful, file at: {}", stdout);
+        Ok(stdout)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(format!("yt-dlp failed: {}", stderr))
