@@ -35,6 +35,17 @@ dist-ssr
 # will have schema files for capabilities auto-completion
 /src-tauri/downloads
 
+# Fetched/built native binaries (ffmpeg, ffprobe, face-detector) — ~80MB,
+# produced by scripts/fetch-binaries.sh and scripts/build-face-detector.sh.
+# Never commit these; they are platform/arch-specific build artifacts.
+/src-tauri/binaries/
+
+# Whisper speech-to-text model blobs (e.g. ggml-base.en.bin, ~141MB). These are
+# downloaded at first run into the app data dir, not shipped with the repo.
+/src-tauri/models/
+
+# Kilo Code agent workspace — has its own node_modules.
+.kilo/
+
 node_modules
 .vscode/
-pnpm-lock.yaml

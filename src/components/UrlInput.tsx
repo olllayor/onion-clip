@@ -1,137 +1,165 @@
-import { useState, useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useReducer, useState, type FormEvent } from "react";
+import {
+  analyzeClips,
+  analyzeCrop,
+  cancelJob,
+  downloadVideo,
+  ensureModelExists,
+  renderClip,
+  transcribeAudio,
+} from "../lib/api";
+import { CANCELLED, type RenderConfig, type WordTiming } from "../types";
+import { errorMessage, isValidVideoUrl } from "../lib/validate";
+import { initialPipelineState, pipelineReducer } from "../state/pipelineReducer";
+import { useProgress } from "../hooks/useProgress";
+import ApiKeyPanel from "./ApiKeyPanel";
+import ProgressBar from "./ProgressBar";
+import ClipCard from "./ClipCard";
+
+/** Words overlapping the clip's time window, not just words wholly inside it -
+ * a word straddling either boundary should still be burned into the captions. */
+function wordsOverlapping(words: WordTiming[], start: number, end: number): WordTiming[] {
+  return words.filter((w) => w.end > start && w.start < end);
+}
 
 export default function UrlInput() {
-  const [url, setUrl] = useState("");
-  const [status, setStatus] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [transcription, setTranscription] = useState<any[]>([]);
-  const [clipSuggestions, setClipSuggestions] = useState<any[]>([]);
-  const [apiKey, setApiKey] = useState(() => {
-    // Load from localStorage on init
-    return localStorage.getItem("onion_openai_api_key") || "";
-  });
-  const [videoPath, setVideoPath] = useState("");
-  const [analyzingCrop, setAnalyzingCrop] = useState<number | null>(null);
-  const [cropResults, setCropResults] = useState<Map<number, any[]>>(new Map());
-  const [rendering, setRendering] = useState<number | null>(null);
-  const [analyzing, setAnalyzing] = useState(false);
+  const [state, dispatch] = useReducer(pipelineReducer, initialPipelineState);
+  const [urlError, setUrlError] = useState<string | null>(null);
+  const [hasApiKey, setHasApiKey] = useState(false);
 
-  // Save to localStorage whenever apiKey changes
-  useEffect(() => {
-    localStorage.setItem("onion_openai_api_key", apiKey);
-  }, [apiKey]);
+  const ingestProgress = useProgress(
+    state.ingest.kind === "running" ? state.ingestJobId : null,
+  );
+  const analyzeProgress = useProgress(
+    state.analyze.kind === "running" ? state.analyzeJobId : null,
+  );
 
-  async function handleIngestion(e: React.FormEvent) {
+  const ingestBusy = state.ingest.kind === "running";
+  const ingestDone = state.ingest.kind === "success";
+
+  async function handleIngestion(e: FormEvent) {
     e.preventDefault();
-    if (!url) return;
+    if (ingestBusy) return;
 
-    setLoading(true);
-    setTranscription([]);
-    
+    if (!isValidVideoUrl(state.url)) {
+      setUrlError("Enter a valid http(s) video URL.");
+      return;
+    }
+    setUrlError(null);
+
+    const jobId = crypto.randomUUID();
+    dispatch({ type: "INGEST_START", jobId });
+
     try {
-      // 1. Download
-      setStatus("Downloading video/audio...");
-      const filePath = await invoke("download_video", { url }) as string;
-      setVideoPath(filePath);
-      
-      // 2. Ensure Model
-      setStatus("Checking transcription model...");
-      await invoke("ensure_model_exists");
-
-      // 3. Transcribe
-      setStatus("Transcribing audio (Word-level)...");
-      const timings = await invoke("transcribe_audio", { filePath }) as any[];
-      setTranscription(timings);
-      
-      setStatus("Ingestion and Transcription completed successfully.");
+      const filePath = await downloadVideo(jobId, state.url.trim());
+      await ensureModelExists(jobId);
+      const words = await transcribeAudio(jobId, filePath);
+      dispatch({ type: "INGEST_SUCCESS", videoPath: filePath, words });
     } catch (error) {
-      console.error(error);
-      setStatus(`Error: ${error}`);
-    } finally {
-      setLoading(false);
+      if (error === CANCELLED) {
+        dispatch({ type: "INGEST_CANCELLED" });
+      } else {
+        dispatch({ type: "INGEST_ERROR", message: errorMessage(error) });
+      }
+    }
+  }
+
+  function handleCancelIngest() {
+    if (state.ingestJobId) {
+      void cancelJob(state.ingestJobId);
     }
   }
 
   async function handleAnalyze() {
-    if (!transcription.length || !apiKey.trim()) return;
-    
-    setAnalyzing(true);
-    setStatus("Analyzing clips with AI...");
-    
+    if (!state.words.length || !hasApiKey || state.analyze.kind === "running") {
+      return;
+    }
+    const jobId = crypto.randomUUID();
+    dispatch({ type: "ANALYZE_START", jobId });
     try {
-      const suggestions = await invoke("analyze_clips", { 
-        words: transcription, 
-        apiKey 
-      }) as any[];
-      setClipSuggestions(suggestions);
-      setStatus(`Found ${suggestions.length} viral clip suggestions!`);
+      const clips = await analyzeClips(jobId, state.words);
+      dispatch({ type: "ANALYZE_SUCCESS", clips });
     } catch (error) {
-      console.error(error);
-      setStatus(`Analysis error: ${error}`);
-    } finally {
-      setAnalyzing(false);
+      if (error === CANCELLED) {
+        dispatch({ type: "ANALYZE_CANCELLED" });
+      } else {
+        dispatch({ type: "ANALYZE_ERROR", message: errorMessage(error) });
+      }
     }
   }
 
-  async function handleAnalyzeCrop(clipIndex: number, startTime: number, endTime: number) {
-    if (!videoPath) return;
-    
-    setAnalyzingCrop(clipIndex);
-    setStatus(`Analyzing face tracking for clip #${clipIndex + 1}...`);
-    
-    try {
-      const coords = await invoke("analyze_crop", { 
-        videoPath, 
-        startTime, 
-        endTime 
-      }) as any[];
-      
-      const newCropResults = new Map(cropResults);
-      newCropResults.set(clipIndex, coords);
-      setCropResults(newCropResults);
-      
-      setStatus(`Crop analysis complete: ${coords.length} keyframes`);
-    } catch (error) {
-      console.error(error);
-      setStatus(`Crop analysis error: ${error}`);
-    } finally {
-      setAnalyzingCrop(null);
+  function handleCancelAnalyze() {
+    if (state.analyzeJobId) {
+      void cancelJob(state.analyzeJobId);
     }
   }
 
-  async function handleExportVideo(clipIndex: number, clip: any) {
-    if (!videoPath || !cropResults.has(clipIndex)) return;
-    
-    setRendering(clipIndex);
-    setStatus(`Rendering video for clip #${clipIndex + 1}...`);
-    
+  async function handleAnalyzeCrop(index: number) {
+    if (!state.videoPath) return;
+    const clip = state.clips[index];
+    const jobId = crypto.randomUUID();
+    dispatch({ type: "CROP_START", index, jobId });
     try {
-      // Filter words for this specific clip's timeframe
-      const clipWords = transcription.filter(w => 
-        w.start >= clip.start_time && w.end <= clip.end_time
+      const cropPlan = await analyzeCrop(
+        jobId,
+        state.videoPath,
+        clip.suggestion.start_time,
+        clip.suggestion.end_time,
       );
-      
-      const outputPath = await invoke("render_clip", { 
-        config: {
-          video_path: videoPath,
-          start_time: clip.start_time,
-          end_time: clip.end_time,
-          words: clipWords,
-          crop_coords: cropResults.get(clipIndex)
-        }
-      }) as string;
-      
-      setStatus(`✅ Video exported successfully: ${outputPath}`);
+      dispatch({ type: "CROP_SUCCESS", index, cropPlan });
     } catch (error) {
-      console.error(error);
-      setStatus(`Export error: ${error}`);
-    } finally {
-      setRendering(null);
+      if (error === CANCELLED) {
+        dispatch({ type: "CROP_CANCELLED", index });
+      } else {
+        dispatch({ type: "CROP_ERROR", index, message: errorMessage(error) });
+      }
     }
   }
 
-  const isSuccess = status.includes("successfully");
+  function handleCancelCrop(index: number) {
+    const jobId = state.clips[index]?.cropJobId;
+    if (jobId) void cancelJob(jobId);
+  }
+
+  async function handleExportVideo(index: number) {
+    if (!state.videoPath) return;
+    const clip = state.clips[index];
+    if (!clip.cropPlan) return;
+
+    const jobId = crypto.randomUUID();
+    dispatch({ type: "RENDER_START", index, jobId });
+    try {
+      const config: RenderConfig = {
+        video_path: state.videoPath,
+        start_time: clip.suggestion.start_time,
+        end_time: clip.suggestion.end_time,
+        words: wordsOverlapping(
+          state.words,
+          clip.suggestion.start_time,
+          clip.suggestion.end_time,
+        ),
+        crop_plan: clip.cropPlan,
+      };
+      const outputPath = await renderClip(jobId, config);
+      dispatch({ type: "RENDER_SUCCESS", index, outputPath });
+    } catch (error) {
+      if (error === CANCELLED) {
+        dispatch({ type: "RENDER_CANCELLED", index });
+      } else {
+        dispatch({ type: "RENDER_ERROR", index, message: errorMessage(error) });
+      }
+    }
+  }
+
+  function handleCancelRender(index: number) {
+    const jobId = state.clips[index]?.renderJobId;
+    if (jobId) void cancelJob(jobId);
+  }
+
+  function handleReset() {
+    dispatch({ type: "RESET" });
+    setUrlError(null);
+  }
 
   return (
     <div className="url-input-container">
@@ -140,125 +168,137 @@ export default function UrlInput() {
           id="youtube-url-input"
           type="url"
           placeholder="Paste YouTube URL here"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
+          value={state.url}
+          onChange={(e) => {
+            dispatch({ type: "SET_URL", url: e.target.value });
+            if (urlError) setUrlError(null);
+          }}
           className="input-field"
-          disabled={loading}
+          disabled={ingestBusy}
         />
-        <button
-          type="submit"
-          disabled={loading || !url}
-          className="primary-button"
-        >
-          {loading ? "Processing..." : "Start Ingestion"}
-        </button>
+        {!ingestBusy && (
+          <button type="submit" disabled={!state.url.trim()} className="primary-button">
+            Start Ingestion
+          </button>
+        )}
       </form>
+      {urlError && <p className="inline-error">{urlError}</p>}
 
-      {status && (
+      {ingestBusy && (
         <div className="status-area">
-          {isSuccess && (
-            <div className="status-badge">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="20 6 9 17 4 12"></polyline>
-              </svg>
-              Ready for Editing
-            </div>
-          )}
-          <p className="status-message">
-            {status}
-          </p>
-          
-          {transcription.length > 0 && (
+          <ProgressBar
+            progress={ingestProgress}
+            fallbackLabel="Starting..."
+            onCancel={handleCancelIngest}
+          />
+        </div>
+      )}
+
+      {state.ingest.kind === "error" && (
+        <div className="status-area">
+          <p className="inline-error">{state.ingest.message}</p>
+          <button onClick={handleReset} className="secondary-button reset-link">
+            Start New Link
+          </button>
+        </div>
+      )}
+
+      {state.ingest.kind === "cancelled" && (
+        <div className="status-area">
+          <p className="inline-neutral">Ingestion cancelled.</p>
+          <button onClick={handleReset} className="secondary-button reset-link">
+            Start New Link
+          </button>
+        </div>
+      )}
+
+      {ingestDone && (
+        <div className="status-area">
+          <div className="status-badge">
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            Ready for Editing
+          </div>
+
+          {state.words.length > 0 && (
             <div className="transcription-preview">
               <h3>Word-level Timestamps:</h3>
               <div className="words-cloud">
-                {transcription.slice(0, 50).map((t, i) => (
-                  <span key={i} className="word-token" title={`${t.start.toFixed(2)}s - ${t.end.toFixed(2)}s`}>
+                {state.words.slice(0, 50).map((t, i) => (
+                  <span
+                    key={i}
+                    className="word-token"
+                    title={`${t.start.toFixed(2)}s - ${t.end.toFixed(2)}s`}
+                  >
                     {t.word}
                   </span>
                 ))}
-                {transcription.length > 50 && <span>...</span>}
+                {state.words.length > 50 && <span>...</span>}
               </div>
-              
-              <div className="analysis-controls">
-                <input
-                  type="password"
-                  placeholder="OpenAI API Key (sk-...)" 
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  className="api-key-input"
+
+              <ApiKeyPanel hasKey={hasApiKey} onChange={setHasApiKey} />
+
+              {state.analyze.kind === "running" ? (
+                <ProgressBar
+                  progress={analyzeProgress}
+                  fallbackLabel="Analyzing for viral clips"
+                  onCancel={handleCancelAnalyze}
                 />
-                <button
-                  onClick={handleAnalyze}
-                  disabled={analyzing || !apiKey.trim()}
-                  className="analyze-button"
-                >
-                  {analyzing ? "Analyzing..." : "🎬 Find Viral Clips"}
-                </button>
-              </div>
+              ) : (
+                <div className="analysis-controls">
+                  <button
+                    onClick={handleAnalyze}
+                    disabled={!hasApiKey}
+                    className="analyze-button"
+                  >
+                    &#127916; Find Viral Clips
+                  </button>
+                </div>
+              )}
+              {state.analyze.kind === "error" && (
+                <p className="inline-error">{state.analyze.message}</p>
+              )}
+              {state.analyze.kind === "cancelled" && (
+                <p className="inline-neutral">Analysis cancelled.</p>
+              )}
             </div>
           )}
 
-          {clipSuggestions.length > 0 && (
+          {state.clips.length > 0 && (
             <div className="clip-suggestions">
-              <h3>🔥 Viral Clip Suggestions</h3>
+              <h3>&#128293; Viral Clip Suggestions</h3>
               <div className="clips-grid">
-                {clipSuggestions.map((clip, i) => (
-                  <div key={i} className="clip-card">
-                    <div className="clip-header">
-                      <span className="clip-rank">#{i + 1}</span>
-                      <div className="virality-meter">
-                        <div 
-                          className="virality-fill" 
-                          style={{width: `${clip.virality_score * 100}%`}}
-                        />
-                        <span className="virality-score">{(clip.virality_score * 100).toFixed(0)}%</span>
-                      </div>
-                    </div>
-                    <div className="clip-time">
-                      {Math.floor(clip.start_time / 60)}:{(clip.start_time % 60).toFixed(0).padStart(2, '0')} → {Math.floor(clip.end_time / 60)}:{(clip.end_time % 60).toFixed(0).padStart(2, '0')}
-                      <span className="duration">({(clip.end_time - clip.start_time).toFixed(0)}s)</span>
-                    </div>
-                    <p className="clip-reason">{clip.reason}</p>
-                    <div className="clip-tags">
-                      {clip.tags.map((tag: string, j: number) => (
-                        <span key={j} className="tag">#{tag}</span>
-                      ))}
-                    </div>
-                    <button
-                      className="crop-analyze-button"
-                      onClick={() => handleAnalyzeCrop(i, clip.start_time, clip.end_time)}
-                      disabled={analyzingCrop === i}
-                    >
-                      {analyzingCrop === i ? "⚙️ Analyzing..." : cropResults.has(i) ? "✅ Crop Ready" : "🎯 Analyze Crop"}
-                    </button>
-                    {cropResults.has(i) && (
-                      <button
-                        className="export-button"
-                        onClick={() => handleExportVideo(i, clip)}
-                        disabled={rendering === i}
-                      >
-                        {rendering === i ? "🎬 Rendering..." : "🚀 Export Video"}
-                      </button>
-                    )}
-                  </div>
+                {state.clips.map((clip, i) => (
+                  <ClipCard
+                    key={i}
+                    index={i}
+                    clip={clip}
+                    videoReady={Boolean(state.videoPath)}
+                    onAnalyzeCrop={handleAnalyzeCrop}
+                    onCancelCrop={handleCancelCrop}
+                    onExportVideo={handleExportVideo}
+                    onCancelRender={handleCancelRender}
+                  />
                 ))}
               </div>
             </div>
           )}
 
-          {isSuccess && (
-            <button 
-              onClick={() => { setUrl(""); setStatus(""); setTranscription([]); setClipSuggestions([]); setVideoPath(""); setCropResults(new Map()); }}
-              className="secondary-button"
-              style={{marginTop: '1rem', background: 'transparent', border: 'none', color: 'rgba(255,255,255,0.4)', cursor: 'pointer', fontSize: '0.8rem', textDecoration: 'underline'}}
-            >
-              Start New Link
-            </button>
-          )}
+          <button onClick={handleReset} className="secondary-button reset-link">
+            Start New Link
+          </button>
         </div>
       )}
     </div>
   );
 }
-
